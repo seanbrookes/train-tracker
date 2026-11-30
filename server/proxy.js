@@ -16,7 +16,7 @@ const PORT = Number(process.env.PROXY_PORT ?? 3001)
 const db = openDb()
 
 const app = express()
-app.use(cors({ origin: 'http://localhost:5173' }))
+app.use(cors({ origin: 'http://localhost:7766' }))
 app.use(express.json({ limit: '50mb' }))
 
 // Serve captured frame images from storage (so the frontend can show them).
@@ -444,12 +444,32 @@ app.post('/api/sightings/:id/crop', async (req, res) => {
 
 // ── Perspective (keystone) correction ───────────────────────────────────────
 const PERSPECTIVE_PY = path.join(__dirname, 'capture', 'perspective.py')
+const STITCH_PY = path.join(__dirname, 'capture', 'stitch.py')
+const ENHANCE_PY = path.join(__dirname, 'capture', 'enhance.py')
 
 function runPerspective(args) {
   return new Promise((resolve, reject) => {
     execFile('python3', [PERSPECTIVE_PY, ...args], { maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) => {
       if (err) return reject(new Error(`perspective.py failed: ${stderr || err.message}`))
       try { resolve(JSON.parse(stdout)) } catch { reject(new Error(`perspective.py bad output: ${stdout.slice(0, 200)}`)) }
+    })
+  })
+}
+
+function runEnhance(args) {
+  return new Promise((resolve, reject) => {
+    execFile('python3', [ENHANCE_PY, ...args], { maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) => {
+      if (err) return reject(new Error(`enhance.py failed: ${stderr || err.message}`))
+      try { resolve(JSON.parse(stdout)) } catch { reject(new Error(`enhance.py bad output: ${stdout.slice(0, 200)}`)) }
+    })
+  })
+}
+
+function runStitch(args) {
+  return new Promise((resolve, reject) => {
+    execFile('python3', [STITCH_PY, ...args], { maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) => {
+      if (err) return reject(new Error(`stitch.py failed: ${stderr || err.message}`))
+      try { resolve(JSON.parse(stdout)) } catch { reject(new Error(`stitch.py bad output: ${stdout.slice(0, 200)}`)) }
     })
   })
 }
@@ -499,6 +519,91 @@ app.post('/api/sightings/:id/perspective/apply', async (req, res) => {
        VALUES (null, ?, ?, ?, ?, ?, ?, null, ?)`,
     )
     .run(s.capture_id ?? null, frameId, new Date().toISOString(), outFile, s.car_type ?? 'covered hopper', s.road_number ?? null, s.note ?? null)
+    .lastInsertRowid
+
+  const media = '/media' + outFile.slice(outFile.indexOf('/storage') + '/storage'.length)
+  res.json({ sightingId: sightId, image_path: outFile, mediaUrl: media })
+})
+
+// POST /api/sightings/:id/enhance -> tune (tone/clarity/perspective), save CLONE.
+// Body: { brightness, contrast, saturation, dehaze, sharpen, corners? }
+app.post('/api/sightings/:id/enhance', async (req, res) => {
+  const s = db.prepare('SELECT * FROM sightings WHERE id = ?').get(req.params.id)
+  if (!s) return res.status(404).json({ error: 'sighting not found' })
+  const src = s.image_path
+  if (!src || !fs.existsSync(src)) return res.status(404).json({ error: 'image file missing' })
+
+  const params = {
+    brightness: req.body?.brightness,
+    contrast: req.body?.contrast,
+    saturation: req.body?.saturation,
+    dehaze: req.body?.dehaze,
+    sharpen: req.body?.sharpen,
+    corners: req.body?.corners,
+  }
+
+  const dir = path.dirname(src)
+  const outFile = path.join(dir, `tune-${Date.now()}.jpg`)
+  try {
+    await runEnhance([src, outFile, JSON.stringify(params)])
+  } catch (e) {
+    return res.status(500).json({ error: e.message })
+  }
+
+  const frameId = db
+    .prepare('INSERT INTO frames (capture_id, file_path, ts, score, blurred) VALUES (?, ?, ?, 1, 0)')
+    .run(s.capture_id ?? null, outFile, 0).lastInsertRowid
+  const sightId = db
+    .prepare(
+      `INSERT INTO sightings (trip_id, capture_id, frame_id, ts, image_path, car_type, road_number, mark_conf, note)
+       VALUES (null, ?, ?, ?, ?, ?, ?, null, ?)`,
+    )
+    .run(s.capture_id ?? null, frameId, new Date().toISOString(), outFile, s.car_type ?? 'covered hopper', s.road_number ?? null, s.note ?? null)
+    .lastInsertRowid
+
+  const media = '/media' + outFile.slice(outFile.indexOf('/storage') + '/storage'.length)
+  res.json({ sightingId: sightId, image_path: outFile, mediaUrl: media })
+})
+
+// POST /api/video/:id/stitch -> composite multiple frames into a wide image.
+// Body: { start, step, count, dx?, dy? }. Start/step in seconds. dx/dy are a
+// constant per-step translation (px); omit for auto (phase-correlation) mode.
+app.post('/api/video/:id/stitch', async (req, res) => {
+  const cap = db.prepare('SELECT * FROM captures WHERE id = ?').get(req.params.id)
+  if (!cap) return res.status(404).json({ error: 'capture not found' })
+  const video = resolveVideo(cap)
+  if (!video) return res.status(404).json({ error: 'video file missing on disk' })
+
+  const start = Number(req.body?.start)
+  const step = Number(req.body?.step)
+  const count = Number(req.body?.count)
+  if (!(start >= 0) || !(step > 0) || !(count >= 2)) {
+    return res.status(400).json({ error: 'start, step (>0), count (>=2) required' })
+  }
+  const dx = req.body?.dx != null && req.body.dx !== '' ? Number(req.body.dx) : undefined
+  const dy = req.body?.dy != null && req.body.dy !== '' ? Number(req.body.dy) : undefined
+
+  const outFile = path.join(ROOT, 'storage', 'frames', String(cap.id), `stitch-${Date.now()}.jpg`)
+  fs.mkdirSync(path.dirname(outFile), { recursive: true })
+
+  try {
+    const args = [video, outFile, String(start), String(step), String(count)]
+    if (dx !== undefined) args.push(String(dx)); else args.push('')
+    if (dy !== undefined) args.push(String(dy)); else args.push('')
+    await runStitch(args)
+  } catch (e) {
+    return res.status(500).json({ error: e.message })
+  }
+
+  const frameId = db
+    .prepare('INSERT INTO frames (capture_id, file_path, ts, score, blurred) VALUES (?, ?, ?, 1, 0)')
+    .run(cap.id, outFile, start).lastInsertRowid
+  const sightId = db
+    .prepare(
+      `INSERT INTO sightings (trip_id, capture_id, frame_id, ts, image_path, car_type, road_number, mark_conf, note)
+       VALUES (null, ?, ?, ?, ?, 'stitch', null, null, ?)`,
+    )
+    .run(cap.id, frameId, new Date().toISOString(), outFile, `stitched ${count} frames from ${start}s`)
     .lastInsertRowid
 
   const media = '/media' + outFile.slice(outFile.indexOf('/storage') + '/storage'.length)
@@ -597,6 +702,16 @@ app.get('/api/video/:id/meta', (req, res) => {
   const cap = db.prepare('SELECT * FROM captures WHERE id = ?').get(req.params.id)
   if (!cap) return res.status(404).json({ error: 'capture not found' })
   res.json({ duration: cap.duration, width: cap.width, height: cap.height, fps: cap.fps })
+})
+
+// GET /api/video/:id/file -> stream the raw archived video (Range supported) so
+// the browser can play/seek it natively instead of per-frame ffmpeg extraction.
+app.get('/api/video/:id/file', (req, res) => {
+  const cap = db.prepare('SELECT * FROM captures WHERE id = ?').get(req.params.id)
+  if (!cap) return res.status(404).json({ error: 'capture not found' })
+  const video = resolveVideo(cap)
+  if (!video) return res.status(404).json({ error: 'video file missing on disk' })
+  res.sendFile(video, { acceptRanges: true })
 })
 
 // GET /api/video/:id/filmstrip -> [{ ts, url }] thumbnails for scrub bar.
@@ -700,4 +815,13 @@ app.post('/db/:collection', (req, res) => {
   res.json({ ok: true, count: Array.isArray(req.body) ? req.body.length : 0 })
 })
 
-app.listen(PORT, () => console.log(`train-tracker proxy running on http://localhost:${PORT}`))
+const httpServer = app.listen(PORT, () => console.log(`train-tracker proxy running on http://localhost:${PORT}`))
+
+function shutdown(signal) {
+  console.log(`\n${signal} received — shutting down train-tracker proxy`)
+  httpServer.close(() => process.exit(0))
+  setTimeout(() => process.exit(0), 5000).unref()
+}
+process.on('SIGINT', () => shutdown('SIGINT'))
+process.on('SIGTERM', () => shutdown('SIGTERM'))
+process.on('SIGHUP', () => shutdown('SIGHUP'))
