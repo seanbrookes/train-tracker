@@ -34,3 +34,7 @@ storage/
 # Trained OCR model + source data downloads (binary)
 eng.traineddata
 server/data/gscd-download.zip
+
+# Python bytecode
+__pycache__/
+*.pyc
